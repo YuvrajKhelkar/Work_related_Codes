@@ -1,0 +1,663 @@
+from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pyspark.sql.functions import *
+from delta.tables import DeltaTable
+import os
+import zipfile
+import tempfile
+import shutil
+import builtins
+
+class HdfcIngestion:
+
+    def __init__(self,env,get_files=False,range_enabled=False,start_date=None,end_date=None,date=None,policy_no=None,year=None,month=None,batch_size=2,**kwargs):
+        if year is None or month is None:
+            today = datetime.now()
+            year = today.year
+            month = today.month
+        year = 2025
+        month = 10
+        self.today = today
+        self.SOURCE_PATH = ("/Volumes/data2_raw_dev/data2_files/data2_volume/download/HDFC/DocumentTransfer")
+        self.ZIP_PATH = ("/Volumes/data2_raw_dev/data2_files/data2_volume/download/HDFC/DocumentTransfer/zipped")
+        self.TARGET_PATH = ("/Volumes/data2_raw_dev/data2_files/data2_volume/download/HDFC/HDFCServer")
+        self.year = year
+        self.month = month
+        self.batch_size = batch_size
+        self.MAX_BATCH_SIZE = self.batch_size * 1024 * 1024 * 1024
+        self.hdfc_folder_metadata = ("data2_enhanced_dev.tmp.hdfc_folder_metadata")
+        self.hdfc_batch_metadata = ("data2_enhanced_dev.tmp.hdfc_batch_metadata")
+        self.hdfc_batch_folder_mapping = ("data2_enhanced_dev.tmp.hdfc_batch_folder_mapping")
+        self.env = env
+        self.get_files = get_files
+        self.range_enabled = range_enabled
+        self.date = date
+        self.policy_no = policy_no
+        self.year = year
+        self.month = month
+        self.batch_size = batch_size
+        if self.range_enabled:
+            self.start_date = self.check_date_format(start_date)
+            self.end_date = self.check_date_format(end_date)
+            self.range_query = f""" AND src_chg_time BETWEEN TO_DATE('{self.start_date}') AND TO_DATE('{self.end_date}')"""
+        else:
+            if not self.date or self.date.strip().lower() == "yesterday":
+                date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+                self.range_query = f""" AND TO_DATE(src_chg_time) = TO_DATE('{date}')"""
+            elif self.date.strip().lower() == "all":
+                self.range_query = ""
+            elif self.date.strip().lower() == "month":
+                self.range_query = f"""AND YEAR(src_chg_time) = YEAR('{self.today}') AND MONTH(src_chg_time) = MONTH('{self.today}')"""
+            else:
+                datetime.strptime(self.date, "%Y-%m-%d")
+        if self.env == 'dev':
+            self.storage_account_path = ("abfss://policy-document-integration@tcnusvcrtsa01.dfs.core.windows.net")
+        elif self.env == 'prod':
+            self.storage_account_path = ("abfss://policy-document@tcnpsvcrtsa01.dfs.core.windows.net")
+
+
+    def check_date_format(self,date_str):
+        try:
+            datetime.strptime(date_str, "%Y-%m-%d")
+            return date_str
+        except ValueError:
+                raise ValueError(f"Invalid date '{date_str}'. Please use 'yesterday' or a date in YYYY-MM-DD format.")
+
+    def copy_file(self,source, target):
+        try:
+            dbutils.fs.cp(source, target)
+            return True, source
+        except Exception as e:
+            return False, f"{source}: {e}"
+        
+    def load_files_parallel_processing(self,path_dict):
+        pairs = list(path_dict.items())
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            futures = [executor.submit(self.copy_file, src, tgt) for src, tgt in pairs]
+            success = 0
+            for future in as_completed(futures):
+                result, msg = future.result()
+                if result:
+                    success += 1
+                else:
+                    print(msg)
+        print(f"Copied {success}/{len(pairs)} files")
+
+    def get_hdfc_files(self):
+        query = f"""
+        WITH policy_cte AS (
+            SELECT DISTINCT
+                policyNo,
+                issuanceDate
+            FROM data2_target_{self.env}.cdm.policy
+            WHERE type = 'INDIVIDUAL'
+            AND COALESCE(issuanceDate, '') <> ''
+            AND TRIM(status) = '20'
+        ),
+        document_cte AS (
+            SELECT
+                proposalNo,
+                attributes:formid      AS formid,
+                attributes:url         AS url,
+                attributes:fileName    AS filename,
+                status
+            FROM data2_target_{self.env}.cdm.proposaldocument
+            WHERE is_deleted = false
+            AND COALESCE(TRIM(attributes:formid::string), '') <> ''
+            AND COALESCE(TRIM(attributes:url::string), '') <> ''
+            AND COALESCE(TRIM(attributes:fileName::string), '') <> ''
+            AND COALESCE(TRIM(attributes:contentType::string), '') <> ''
+            AND attributes:formid IN (
+                    'U02609',
+                    'U04601',
+                    'U11403',
+                    'U25801',
+                    'U26601',
+                    'U34901',
+                    'U10278',
+                    'U28102'
+            ) {self.range_query}
+        )
+        SELECT
+            p.policyNo,
+            p.issuanceDate,
+            d.formid,
+            d.url,
+            d.filename as source_file_name,
+            case d.formid
+                when 'U02609' then 'Common Application Forms.pdf'
+                when 'U04601' then 'Policy Information Page.pdf'
+                when 'U11403' then 'Sales Illustration.pdf'
+                when 'U25801' then 'FPF.pdf'
+                when 'U26601' then 'HDFC CCD.pdf'
+                when 'U34901' then 'Suitability Analysis.pdf'
+                when 'U10278' then 'Bank Suitability Profiler.pdf'
+                when 'U28102' then 'Cluster Head Approval.pdf'
+            end as target_file_name,
+            d.status,
+            concat_ws('/', 'abfss://policy-document-integration@tcnusvcrtsa01.dfs.core.windows.net', d.url) as sourceUrl,
+            concat_ws(
+                '/',
+                '/Volumes/data2_raw_dev/data2_files/data2_volume/download/HDFC/DocumentTransfer',
+                year(p.issuanceDate),
+                month(p.issuanceDate),
+                p.policyNo,
+                concat(
+                    case d.formid
+                        when 'U02609' then 'Common Application Forms'
+                        when 'U04601' then 'Policy Information Page'
+                        when 'U11403' then 'Sales Illustration'
+                        when 'U25801' then 'FPF'
+                        when 'U26601' then 'HDFC CCD'
+                        when 'U34901' then 'Suitability Analysis'
+                        when 'U10278' then 'Bank Suitability Profiler'
+                        when 'U28102' then 'Cluster Head Approval'
+                    end,
+                    '.',
+                    substring_index(
+                        element_at(split(d.url, '/'), -1),
+                        '.',
+                        -1
+                    )
+                )
+            ) AS targetUrl
+        FROM policy_cte p
+        LEFT JOIN document_cte d
+            ON p.policyNo = d.proposalNo
+            where COALESCE(d.formid,'') <> ''
+            and COALESCE(d.url,'') <> ''
+            and COALESCE(d.filename,'') <> ''"""
+
+        df = spark.sql(query)
+        
+        return df
+    
+    def get_hdfc_files_test(self):
+        query = f"""
+        WITH policy_cte AS (
+            SELECT DISTINCT
+                policyNo,
+                issuanceDate
+            FROM data2_target_{self.env}.cdm.policy
+            WHERE type = 'INDIVIDUAL'
+            AND COALESCE(issuanceDate, '') <> ''
+            AND TRIM(status) = '20'
+        ),
+        document_cte AS (
+            SELECT
+                proposalNo,
+                attributes:formid      AS formid,
+                attributes:url         AS url,
+                attributes:fileName    AS filename,
+                status
+            FROM data2_target_{self.env}.cdm.proposaldocument
+            WHERE is_deleted = false
+            AND COALESCE(TRIM(attributes:formid::string), '') <> ''
+            AND COALESCE(TRIM(attributes:url::string), '') <> ''
+            AND COALESCE(TRIM(attributes:fileName::string), '') <> ''
+            AND COALESCE(TRIM(attributes:contentType::string), '') <> ''
+            AND attributes:formid IN (
+                    'U02609',
+                    'U04601',
+                    'U11403',
+                    'U25801',
+                    'U26601',
+                    'U34901',
+                    'U10278',
+                    'U28102'
+            ) {self.range_query}
+        )
+        SELECT
+            p.policyNo,
+            p.issuanceDate,
+            d.formid,
+            d.url,
+            d.filename as source_file_name,
+            case d.formid
+                when 'U02609' then 'Common Application Forms.pdf'
+                when 'U04601' then 'Policy Information Page.pdf'
+                when 'U11403' then 'Sales Illustration.pdf'
+                when 'U25801' then 'FPF.pdf'
+                when 'U26601' then 'HDFC CCD.pdf'
+                when 'U34901' then 'Suitability Analysis.pdf'
+                when 'U10278' then 'Bank Suitability Profiler.pdf'
+                when 'U28102' then 'Cluster Head Approval.pdf'
+            end as target_file_name,
+            d.status,
+            concat_ws('/', '{self.storage_account_path}', d.url) as sourceUrl,
+            concat_ws(
+                '/',
+                '{self.SOURCE_PATH}',
+                year(p.issuanceDate),
+                month(p.issuanceDate),
+                p.policyNo,
+                concat(
+                    case d.formid
+                        when 'U02609' then 'Common Application Forms'
+                        when 'U04601' then 'Policy Information Page'
+                        when 'U11403' then 'Sales Illustration'
+                        when 'U25801' then 'FPF'
+                        when 'U26601' then 'HDFC CCD'
+                        when 'U34901' then 'Suitability Analysis'
+                        when 'U10278' then 'Bank Suitability Profiler'
+                        when 'U28102' then 'Cluster Head Approval'
+                    end,
+                    '.',
+                    substring_index(
+                        element_at(split(d.url, '/'), -1),
+                        '.',
+                        -1
+                    )
+                )
+            ) AS targetUrl
+        FROM policy_cte p
+        LEFT JOIN document_cte d
+            ON p.policyNo = d.proposalNo
+            where COALESCE(d.formid,'') <> ''
+            and COALESCE(d.url,'') <> ''
+            and COALESCE(d.filename,'') <> ''"""
+
+        # df = spark.sql(query)
+        
+        return query
+
+    def create_required_tables(self):
+        created_tables = []
+        if not spark.catalog.tableExists(self.hdfc_folder_metadata):
+            spark.sql(f"""CREATE TABLE IF NOT EXISTS {self.hdfc_folder_metadata} (
+                    id BIGINT GENERATED ALWAYS AS IDENTITY,
+                    folder_id STRING,
+                    folder_path STRING,
+                    size_bytes BIGINT,
+                    year BIGINT,
+                    month BIGINT,
+                    batch_id BIGINT,
+                    processed STRING,
+                    created_ts TIMESTAMP
+                );""")
+            created_tables.append(self.hdfc_folder_metadata)
+        if not spark.catalog.tableExists(self.hdfc_batch_metadata):
+            spark.sql(f"""CREATE TABLE IF NOT EXISTS {self.hdfc_batch_metadata} (
+                    batch_id BIGINT,
+                    year BIGINT,
+                    month BIGINT,
+                    batch_size_bytes BIGINT,
+                    folder_count BIGINT,
+                    zip_path STRING,
+                    status STRING,
+                    created_ts TIMESTAMP,
+                    transferred_ts TIMESTAMP
+                );""")
+            created_tables.append(self.hdfc_batch_metadata)
+        if not spark.catalog.tableExists(self.hdfc_batch_folder_mapping):
+            spark.sql(f"""CREATE TABLE IF NOT EXISTS {self.hdfc_batch_folder_mapping} (
+                    batch_id BIGINT,
+                    folder_id STRING,
+                    year BIGINT,
+                    month BIGINT
+                );""")
+            created_tables.append(self.hdfc_batch_folder_mapping)
+
+        return created_tables
+
+    def normalize_volume_path(self, path: str) -> str:
+        """Convert dbfs:/Volumes/... to /Volumes/..."""
+        if path.startswith("dbfs:/Volumes/"):
+            return path.replace("dbfs:/Volumes/", "/Volumes/", 1)
+        return path
+
+
+    def get_source_folders(self, year=None, month=None):
+        today = datetime.now()
+        year = year or self.year
+        month = month or self.month
+        source_path = f"{self.SOURCE_PATH}/{year}/{month}"
+        folders = [
+            self.normalize_volume_path(item.path.rstrip("/"))
+            for item in dbutils.fs.ls(source_path)
+            if item.isDir()
+        ]
+        return folders
+    
+
+    def get_folder_size_fast(self, folder):
+        files = dbutils.fs.ls(folder)
+        return builtins.sum(
+            f.size for f in files
+        )
+
+    def append_to_related_table(self, df, case):
+        table_mapping = {
+            1: self.hdfc_folder_metadata,
+            2: self.hdfc_batch_metadata,
+            3: self.hdfc_batch_folder_mapping
+        }
+        table_name = table_mapping.get(case)
+        if not table_name:
+            raise ValueError(f"Invalid case: {case}")
+        df.write.mode("append").saveAsTable(table_name)
+
+    def create_batches(self):
+        folder_df = (
+        spark.table(self.hdfc_folder_metadata)
+        .filter(
+            (col("processed") == "PENDING") &
+            (col("year") == self.year) &
+            (col("month") == self.month)
+        )
+        .orderBy("id")
+        ).select("id", "size_bytes", "batch_id")
+
+        rows = folder_df.collect()
+        batch_id = 1
+        running_size = 0
+        folder_updates = []
+        for row in rows:
+            if running_size + row.size_bytes > self.MAX_BATCH_SIZE:
+                batch_id += 1
+                running_size = 0
+            folder_updates.append(
+                (
+                    row.id,
+                    batch_id
+                )
+            )
+            running_size += row.size_bytes
+        folder_updates_df = spark.createDataFrame(folder_updates,["id", "batch_id"])
+        target = DeltaTable.forName(
+            spark,
+            self.hdfc_folder_metadata
+        )
+        (
+            target.alias("t")
+            .merge(
+                folder_updates_df.alias("s"),
+                "t.id = s.id"
+            )
+            .whenMatchedUpdate(
+                set={"batch_id": "s.batch_id"}
+            )
+            .execute()
+        )
+
+    def zip_batch_path(self, batch_id):
+        folders = (
+            spark.table(self.hdfc_folder_metadata)
+            .filter(
+                (col("processed") == "PENDING") &
+                (col("year") == self.year) &
+                (col("month") == self.month) &
+                (col("batch_id") == batch_id)
+            )
+            .select("folder_path")
+            .collect()
+        )
+        folder_paths = [row.folder_path for row in folders]
+        return folder_paths
+    
+    def get_batches(self):
+        batches = (
+            spark.table(self.hdfc_batch_metadata)
+            .filter(
+                (col("status") == "PENDING") &
+                (col("year") == self.year) &
+                (col("month") == self.month)
+            )
+            .select("batch_id")
+            .collect()
+        )
+        batch_ids = [row.batch_id for row in batches]
+        return sorted(batch_ids)
+    
+    def process_batch(self, batch_id, folder_paths):
+        """
+        Zip all folders belonging to one batch.
+        1. Create one ZIP per batch.
+        2. Validate the ZIP.
+        3. Copy ZIP to ZIP_PATH.
+        Returns the final ZIP path.
+        """
+        zip_filename = (
+            f"batch_{self.year}_{self.month}_{batch_id}.zip"
+        )
+        staging_zip_path = os.path.join(
+            self.ZIP_PATH,
+            zip_filename
+        )
+        os.makedirs(self.ZIP_PATH, exist_ok=True)
+        local_zip_path = None
+        try:
+            # Create temporary ZIP on driver local storage
+            with tempfile.NamedTemporaryFile(
+                suffix=".zip",
+                delete=False
+            ) as temp_file:
+
+                local_zip_path = temp_file.name
+
+            # Create one ZIP containing every folder in this batch
+            with zipfile.ZipFile(
+                local_zip_path,
+                mode="w",
+                compression=zipfile.ZIP_DEFLATED,
+                compresslevel=6
+            ) as zipf:
+
+                for folder_path in folder_paths:
+                    folder_path = folder_path.rstrip("/")
+                    folder_name = os.path.basename(folder_path)
+                    for root, dirs, files in os.walk(folder_path):
+                        for file_name in files:
+                            file_path = os.path.join(
+                                root,
+                                file_name
+                            )
+                            relative_path = os.path.relpath(
+                                file_path,
+                                folder_path
+                            )
+                            # Preserve each folder inside the ZIP
+                            archive_path = os.path.join(
+                                folder_name,
+                                relative_path
+                            )
+                            zipf.write(
+                                file_path,
+                                arcname=archive_path
+                            )
+            # Validate ZIP before copying
+            with zipfile.ZipFile(
+                local_zip_path,
+                "r"
+            ) as zipf:
+                bad_file = zipf.testzip()
+                if bad_file is not None:
+                    raise Exception(
+                        f"Corrupted file inside ZIP: {bad_file}"
+                    )
+                if not zipf.namelist():
+                    raise Exception(
+                        f"ZIP is empty for batch: {batch_id}"
+                    )
+            # Copy ZIP to staging Volume
+            shutil.copy2(
+                local_zip_path,
+                staging_zip_path
+            )
+
+            spark.sql(f"""UPDATE {self.hdfc_folder_metadata} SET processed = 'STAGING' WHERE processed = 'PENDING' AND year = {self.year} AND month = {self.month} AND batch_id = {batch_id}""")
+            spark.sql(f"""UPDATE {self.hdfc_batch_metadata} SET status = 'STAGING' , zip_path = '{staging_zip_path}' WHERE status = 'PENDING' AND year = {self.year} AND month = {self.month} and batch_id = {batch_id}""")
+
+            print(f"Successfully processed batch: {batch_id}")
+            print(f"Staging ZIP: {staging_zip_path}")
+
+            return {
+                "batch_id": batch_id,
+                "zip_path": staging_zip_path,
+                "status": "SUCCESS"
+            }
+
+
+        except Exception as e:
+            print(f"Failed batch {batch_id}: {str(e)}")
+            raise
+        finally:
+            if (local_zip_path and os.path.exists(local_zip_path)):
+                os.remove(local_zip_path)
+
+    def process_batches_parallel(self, max_workers=4):
+        batch_ids = self.get_batches()
+        if not batch_ids:
+            print("No pending batches found.")
+            return []
+        print(f"Total batches to process: {len(batch_ids)}")
+
+        # Fetch folder paths before starting threads
+        batch_folder_map = {}
+
+        for batch_id in batch_ids:
+            folder_paths = self.zip_batch_path(batch_id)
+            if folder_paths:
+                batch_folder_map[batch_id] = folder_paths
+            else:
+                print(f"No folders found for batch: {batch_id}")
+
+        successful = []
+        failed = []
+
+        # Process batches in parallel
+        with ThreadPoolExecutor(
+            max_workers=max_workers
+        ) as executor:
+
+            futures = {
+                executor.submit(
+                    self.process_batch,
+                    batch_id,
+                    folder_paths
+                ): batch_id
+
+                for batch_id, folder_paths
+                in batch_folder_map.items()
+            }
+
+            for future in as_completed(futures):
+                batch_id = futures[future]
+                try:
+                    result = future.result()
+                    successful.append(result)
+                except Exception as e:
+                    failed.append((batch_id, str(e)))
+                    print(f"Batch failed: {batch_id} | {e}")
+        print("\n========== Batch Processing Summary ==========")
+        print(f"Total batches: {len(batch_folder_map)}")
+        print(f"Successful: {len(successful)}")
+        print(f"Failed: {len(failed)}")
+
+        return failed
+    
+    def source_to_documentTransfer(self):
+        df = self.get_hdfc_files(self.env,self.range_query)
+        path_dict = {row["sourceUrl"]: row["targetUrl"] for row in df.select("sourceUrl", "targetUrl").collect()}
+        self.load_files_parallel_processing(path_dict,copy_file)
+
+    def calculate_folder_Mertics(self):
+        try:
+            print( f"Batch size is set to : {self.batch_size}GB")
+            created_tables = self.create_required_tables()
+            if created_tables:
+                print(f"Created tables: {', '.join(created_tables)}")
+            print("Fetching folders for current month...🥱")
+            folders = self.get_source_folders(self.year,self.month)
+            base = len(folders)
+            print("Total folders to be processesd : ", base)
+            print("Calculating size of folders...")
+            print(f"To check the processed Mertics refer : 👉 {self.hdfc_folder_metadata} 👈")
+            hdfc_folder_metadata_df = []
+            cnt = 0
+            for folder_path in folders:
+                size_bytes = self.get_folder_size_fast(folder_path)
+                hdfc_folder_metadata_df.append((folder_path.split("/")[-1],folder_path,size_bytes,self.year,self.month,-1,"PENDING"))
+                cnt += 1
+                if cnt % 500 == 0:
+                    print(f"Processed folders :{cnt}/{base}")
+            df = spark.createDataFrame(hdfc_folder_metadata_df,["folder_id","folder_path","size_bytes","year","month","batch_id","processed"]).withColumn("created_ts",current_timestamp())
+            self.append_to_related_table(df,1)
+            print("calculation completed ✅")
+        except Exception as e:
+            print("\n😰 Error in processing folders --->", e)
+
+    def generate_batches(self):
+        try:
+            print("\nCreating batches to bundel in a zip...")
+            self.create_batches()
+            hdfc_batch_metadata_df = (
+                spark.table(self.hdfc_folder_metadata)
+                .filter(col("batch_id").isNotNull())
+                .groupBy("batch_id","year","month")
+                .agg(
+                    sum("size_bytes").alias("batch_size_bytes"),
+                    count("*").alias("folder_count")
+                )
+                .withColumn("zip_path", lit(None).cast("string"))
+                .withColumn("status", lit("PENDING"))
+                .withColumn("created_ts", current_timestamp())
+                .withColumn("transferred_ts", lit(None).cast("timestamp"))
+                )
+            self.append_to_related_table(hdfc_batch_metadata_df,2)
+            print(f"To check batch status refer : 👉 {self.hdfc_batch_metadata} 👈")
+            print("\nFolder bundles created ✅...")
+        except Exception as e:
+            print("\n😰 Error in processing folders ---> ", e)
+
+    def documentTransfer_to_staging(self):
+        try:
+            print("Starting with zipping batches and loading to staging...😄")
+            failed_batches = self.process_batches_parallel(max_workers=4)
+            if failed_batches:
+                print("\n😲Failed batches:")
+                for batch_id, error in failed_batches:
+                    print(batch_id, error)
+        except Exception as e:
+            print("\n🤧 Error in processing folders ---> ", e)
+
+    def staging_to_HDFCserver(self):
+        pass
+
+    def clearStaging_after7Days(self):
+        pass
+
+    def archive_6MonthOldFiles(self):
+        pass
+
+
+
+dbutils.widgets.removeAll()
+dbutils.widgets.dropdown("get_policy_files", "false", ["true", "false"], "Find Policy Files")
+get_files = dbutils.widgets.get("get_policy_files") == "true"
+if not get_files:
+    dbutils.widgets.dropdown("Environment", "dev", ["dev", "prod"], "Environment")
+    dbutils.widgets.dropdown("range", "false", ["true", "false"], "Query between range")
+    range_enabled = dbutils.widgets.get("range") == "true"
+    env = dbutils.widgets.get("Environment")
+    if range_enabled:
+        dbutils.widgets.text("start_date", "")
+        dbutils.widgets.text("end_date", "")
+        start_date = dbutils.widgets.get("start_date")
+        end_date = dbutils.widgets.get("end_date")
+        range_query = f""" AND src_chg_time BETWEEN TO_DATE('{start_date}') AND TO_DATE('{end_date}')"""
+    else:
+        dbutils.widgets.text("date", "yesterday")
+        date = dbutils.widgets.get("date")
+        if not date or date.strip().lower() == "yesterday":
+            date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+            range_query = f""" AND TO_DATE(src_chg_time) = TO_DATE('{date}')"""
+        elif date.strip().lower() == "all":
+            range_query = f""" AND TO_DATE(src_chg_time) = TO_DATE('{date}')"""
+        elif date.strip().lower() == "month":
+            range_query = f"""AND YEAR(src_chg_time) = YEAR('{date}') AND MONTH(src_chg_time) = MONTH('{date}')"""
+        else:
+            datetime.strptime(date, "%Y-%m-%d")
+if get_files:
+    dbutils.widgets.text("PolicyNo", "")
+    policyNo = dbutils.widgets.get("PolicyNo")
